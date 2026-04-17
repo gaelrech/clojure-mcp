@@ -212,26 +212,38 @@
 ;; helper tool to demonstrate how all this gets hooked together
 
 (defn mcp-server
-  "Creates a basic stdio mcp server"
-  []
-  (log/info "Starting MCP server")
-  (try
-    (let [transport-provider (StdioServerTransportProvider. (McpJsonMapper/getDefault))
-          server (-> (McpServer/async transport-provider)
-                     (.serverInfo "clojure-server" "0.1.11")
-                     (.capabilities (-> (McpSchema$ServerCapabilities/builder)
-                                        (.tools true)
-                                        (.prompts true)
-                                        (.resources true true) ;; resources method takes two boolean parameters
-                                        #_(.logging)
-                                        (.build)))
-                     (.build))]
+  "Creates a basic stdio mcp server.
 
-      (log/info "MCP server initialized successfully")
-      server)
-    (catch Exception e
-      (log/error e "Failed to initialize MCP server")
-      (throw e))))
+   When components are provided, registers them in the builder phase (before
+   .build()) so that no notifications/tools/list_changed are emitted during
+   the MCP initialize handshake. This fixes the protocol ordering violation
+   where clients mark the server as failed because notifications arrive before
+   the initialize response."
+  ([] (mcp-server {}))
+  ([{:keys [tools prompts resources]}]
+   (log/info "Starting MCP server")
+   (try
+     (let [transport-provider (StdioServerTransportProvider. (McpJsonMapper/getDefault))
+           server (-> (McpServer/async transport-provider)
+                      (.serverInfo "clojure-server" "0.1.11")
+                      (.capabilities (-> (McpSchema$ServerCapabilities/builder)
+                                         (.tools true)
+                                         (.prompts true)
+                                         (.resources true true)
+                                         #_(.logging)
+                                         (.build)))
+                      ;; Pre-register components before .build() so the full tool list
+                      ;; is available in the initialize response — no post-build
+                      ;; addTool() calls are needed for the initial set of tools.
+                      (.tools ^java.util.List (mapv create-async-tool (or tools [])))
+                      (.resources ^java.util.List (mapv create-async-resource (or resources [])))
+                      (.prompts ^java.util.List (mapv create-async-prompt (or prompts [])))
+                      (.build))]
+       (log/info "MCP server initialized successfully")
+       server)
+     (catch Exception e
+       (log/error e "Failed to initialize MCP server")
+       (throw e)))))
 
 (defn load-config-handling-validation-errors
   ([config-file user-dir]
@@ -514,32 +526,36 @@
                 (doall (make-resources-fn nrepl-client-atom working-dir)))})
 
 (defn setup-mcp-server
-  "Sets up an MCP server by building components, creating the server, and registering components.
-   
+  "Sets up an MCP server by building components, applying config-based filtering,
+   and creating the server with components pre-registered in the builder phase.
+
    This function encapsulates the common pattern used by both stdio and SSE transports:
    1. Build components using factory functions
-   2. Create the MCP server (transport-specific)
-   3. Register components with filtering
-   
+   2. Filter components per config
+   3. Create the MCP server via server-thunk, passing filtered components so they
+      can be registered BEFORE .build() — avoiding premature notifications
+
    Args:
    - nrepl-client-atom: Atom containing the nREPL client map
    - working-dir: Working directory path
    - component-factories: Map with factory functions (:make-tools-fn, :make-prompts-fn, :make-resources-fn)
-   - server-thunk: Zero-argument function that creates and returns a map with :mcp-server
-   
-   The server-thunk is called AFTER components are built but BEFORE they are registered,
-   ensuring components are ready for immediate registration once the server starts.
-   
+   - server-thunk: One-argument function that receives a filtered-components map
+                   {:keys [tools prompts resources]} and returns a map with :mcp-server.
+                   The thunk is responsible for pre-registering components in the builder.
+
    Returns: The result map from server-thunk (containing at least :mcp-server)"
   [nrepl-client-atom working-dir component-factories server-thunk]
-  ;; Build components first to minimize latency
   (let [components (build-components nrepl-client-atom working-dir component-factories)
-        ;; Create server after components are ready
-        server-result (server-thunk)
-        mcp-server (:mcp-server server-result)]
-    ;; Register components with filtering
-    (register-components mcp-server @nrepl-client-atom components)
-    server-result))
+        nrepl-map  @nrepl-client-atom
+        ;; Apply config-based filtering before builder phase
+        filtered   {:tools     (filterv #(config/tool-id-enabled? nrepl-map (:id %))
+                                        (or (:tools components) []))
+                    :resources (filterv #(config/resource-name-enabled? nrepl-map (:name %))
+                                        (or (:resources components) []))
+                    :prompts   (filterv #(config/prompt-name-enabled? nrepl-map (:name %))
+                                        (or (:prompts components) []))}]
+    ;; Pass filtered components to server-thunk for pre-registration in the builder
+    (server-thunk filtered)))
 
 (defn build-and-start-mcp-server-impl
   "Internal implementation of MCP server startup.
@@ -585,8 +601,9 @@
         server-result (setup-mcp-server nrepl-client-atom
                                         working-dir
                                         component-factories
-                                        ;; stdio server creation thunk returns map
-                                        (fn [] {:mcp-server (mcp-server)}))
+                                        ;; Thunk receives filtered components and pre-registers
+                                        ;; them in the builder phase before .build()
+                                        (fn [components] {:mcp-server (mcp-server components)}))
         mcp (:mcp-server server-result)]
     (swap! nrepl-client-atom assoc :mcp-server mcp)
     nil))
